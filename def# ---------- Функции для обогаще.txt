@@ -1,0 +1,66 @@
+def# ---------- Функции для обогащения из справочника ----------
+ build_advance_lookup(variants_df: pd.DataFrame) -> dict:
+    lookup = {}
+    for _, row in variants_df.iterrows():
+        counterparty = row['Контрагент']
+        raw_num = row.get('Соглашение') or row.get('Договор')
+        if pd.isna(raw_num):
+            continue
+        clean_num = extract_contract_number_cached(str(raw_num))
+        if not clean_num:
+            continue
+
+        key = (counterparty, clean_num)
+        entry = {
+            'is_advance': row['Вариант оплаты'] == 'Оплата до отгрузки',
+            'date_from': pd.to_datetime(row['Договор Дата начала действия'], dayfirst=True, errors='coerce'),
+            'date_to': pd.to_datetime(row['Договор Дата окончания действия'], dayfirst=True, errors='coerce'),
+        }
+        lookup.setdefault(key, []).append(entry)
+    return lookup
+
+
+def enrich_terms_with_advance(df_terms: pd.DataFrame, lookup: dict) -> pd.DataFrame:
+    from parsers import extract_contract_number_cached
+
+    def update_variants(row):
+        counterparty = row['Поставщик']   # <-- ПРОВЕРЬТЕ ИМЯ СТОЛБЦА!
+        raw_num = row.get('Номер_clean') or row.get('Наименование_raw')
+        clean_num = extract_contract_number_cached(str(raw_num)) if raw_num else None
+        if not clean_num:
+            return row['variants']
+
+        key = (counterparty, clean_num)
+        if key not in lookup:
+            return row['variants']
+
+        candidates = lookup[key]
+        target_date = row.get('Действует с')
+        if pd.isna(target_date):
+            target_date = None
+
+        best_match = None
+        for cand in candidates:
+            if pd.isna(cand['date_from']) and pd.isna(cand['date_to']):
+                best_match = cand
+                break
+            if target_date:
+                if cand['date_from'] <= target_date and (pd.isna(cand['date_to']) or cand['date_to'] >= target_date):
+                    best_match = cand
+                    break
+        if best_match is None and candidates:
+            best_match = candidates[0]
+
+        if best_match is None:
+            return row['variants']
+
+        new_variants = []
+        for var in row['variants']:
+            var_copy = var.copy()
+            var_copy['is_advance'] = best_match['is_advance']
+            new_variants.append(var_copy)
+        return new_variants
+
+    df_terms = df_terms.copy()
+    df_terms['variants'] = df_terms.apply(update_variants, axis=1)
+    return df_terms
